@@ -61,14 +61,6 @@ function idValido(n) {
   return Number.isInteger(n) && n > 0;
 }
 
-// usuario_id é o uuid da pessoa no Supabase Auth (auth.users), não um número.
-function uuidValido(texto) {
-  return (
-    typeof texto === "string" &&
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(texto)
-  );
-}
-
 // Limite da coluna descricao no banco: varchar(120).
 const DESCRICAO_MAX = 120;
 
@@ -82,7 +74,7 @@ app.post("/lancamentos", async (req, res) => {
   const texto = typeof descricao === "string" ? descricao.trim() : "";
 
   const errados = {
-    usuario_id: !usuario_id,
+    usuario_id: !idValido(usuario_id),
     conta_id: !idValido(conta_id),
     categoria_id: !idValido(categoria_id),
     tipo: tipo !== "entrada" && tipo !== "saida",
@@ -97,7 +89,7 @@ app.post("/lancamentos", async (req, res) => {
   }
 
   try {
-    // A API fala "data_lancamento" e "lancamento_id"; a tabela chama "data" e "id".
+    // A API e a tabela usam os mesmos nomes (data_lancamento, lancamento_id).
     // O id é gerado pelo banco: não enviamos, só pedimos de volta.
     const { data: linha, error } = await supabase
       .from("lancamentos")
@@ -119,16 +111,100 @@ app.post("/lancamentos", async (req, res) => {
   } catch (err) {
     // O detalhe fica só no log do servidor; quem chamou recebe um erro curto.
     console.error("Falha ao gravar lançamento:", err);
-    res.status(500).json({ erro: "erro_ao_gravar_lancamento", err });
+    res.status(500).json({ erro: "erro_ao_gravar_lancamento" });
   }
 });
 
-// JSON malformado no corpo: nenhum campo pôde ser lido.
+// GET /transacoes?mes=AAAA-MM: lançamentos do mês e totais por tipo.
+// A consulta é sempre da Claudia (usuario_id 1 em public.usuarios).
+const USUARIO_ID_CONSULTA = 1;
+const TAMANHO_PAGINA = 1000; // o Supabase devolve no máximo ~1000 linhas por pedido
+
+// "AAAA-MM" com mês de 01 a 12. Devolve o primeiro dia do mês e o primeiro dia do
+// mês seguinte (o fim fica de fora, então funciona em dezembro e em qualquer tipo de data).
+// Qualquer outra coisa (outro formato, outro tipo, "2025-13", lista de meses) devolve null.
+function intervaloDoMes(texto) {
+  const partes = typeof texto === "string" ? /^(\d{4})-(0[1-9]|1[0-2])$/.exec(texto) : null;
+  if (!partes || partes[1] === "0000") return null;
+  const ano = Number(partes[1]);
+  const mes = Number(partes[2]);
+  const anoSeguinte = mes === 12 ? ano + 1 : ano;
+  const mesSeguinte = mes === 12 ? 1 : mes + 1;
+  return {
+    inicio: `${partes[1]}-${partes[2]}-01`,
+    fim: `${String(anoSeguinte).padStart(4, "0")}-${String(mesSeguinte).padStart(2, "0")}-01`,
+  };
+}
+
+// Lê todas as páginas, pedindo a próxima a partir do que realmente veio, até uma página
+// vazia. Assim nenhum mês é cortado em silêncio, mesmo se o limite do projeto for menor.
+async function lancamentosDoMes({ inicio, fim }) {
+  const linhas = [];
+  for (;;) {
+    const { data, error } = await supabase
+      .from("lancamentos")
+      .select("lancamento_id, conta_id, categoria_id, tipo, valor, data_lancamento, descricao")
+      .eq("usuario_id", USUARIO_ID_CONSULTA)
+      .gte("data_lancamento", inicio)
+      .lt("data_lancamento", fim)
+      .order("data_lancamento")
+      .order("lancamento_id")
+      .range(linhas.length, linhas.length + TAMANHO_PAGINA - 1);
+    if (error) throw error;
+    if (data.length === 0) return linhas;
+    linhas.push(...data);
+  }
+}
+
+// Soma em centavos (inteiros) para o total não sair 0.30000000000000004.
+// Tipo sem lançamento fica 0, nunca ausente.
+function totaisPorTipo(linhas) {
+  const centavos = { entrada: 0, saida: 0 };
+  for (const linha of linhas) {
+    if (linha.tipo in centavos) centavos[linha.tipo] += Math.round(Number(linha.valor) * 100);
+  }
+  return { entrada: centavos.entrada / 100, saida: centavos.saida / 100 };
+}
+
+app.get("/transacoes", async (req, res) => {
+  const intervalo = intervaloDoMes(req.query.mes);
+  if (!intervalo) {
+    return camposInvalidos(res, ["mes"]);
+  }
+
+  try {
+    const lancamentos = await lancamentosDoMes(intervalo);
+    res.status(200).json({
+      mes: req.query.mes,
+      usuario_id: USUARIO_ID_CONSULTA,
+      lancamentos,
+      totais: totaisPorTipo(lancamentos),
+    });
+  } catch (err) {
+    // O detalhe fica só no log do servidor; quem chamou recebe um erro curto.
+    console.error("Falha ao consultar transações:", err);
+    res.status(500).json({ erro: "erro_ao_consultar_transacoes" });
+  }
+});
+
+// Rota que não existe: JSON, como o resto da API (o padrão do Express é HTML).
+app.use((req, res) => {
+  res.status(404).json({ erro: "rota_nao_encontrada" });
+});
+
+// Último handler: nenhum erro sai daqui com detalhe interno.
 app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  // JSON malformado no corpo: nenhum campo pôde ser lido.
   if (err.type === "entity.parse.failed") {
     return camposInvalidos(res, CAMPOS);
   }
-  next(err);
+  // Outros erros de pedido (corpo grande demais, charset inválido...): culpa de quem chamou.
+  if (err.status >= 400 && err.status < 500) {
+    return res.status(err.status).json({ erro: "requisicao_invalida" });
+  }
+  console.error("Erro não tratado:", err);
+  res.status(500).json({ erro: "erro_interno" });
 });
 
 // 6. subir o servidor: escutar a porta do ambiente, ou 3000 de reserva
