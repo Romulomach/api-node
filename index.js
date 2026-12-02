@@ -187,6 +187,126 @@ app.get("/transacoes", async (req, res) => {
   }
 });
 
+// POST /webhooks/tally: cada resposta do formulário do Tally vira um lançamento de saída.
+// Corpo: { data: { submissionId, fields: { email, valor, data, descricao } } }
+const CAMPOS_TALLY = ["submissionId", "email", "valor", "data", "descricao"];
+
+// Formato brasileiro: ponto separa o milhar, vírgula separa os centavos.
+// "1.250,80" -> 1250.8. Aceita "R$" na frente e número puro. Zero, negativo, "12.5"
+// (ponto que não é milhar) e qualquer outro formato devolvem null.
+function valorBrasileiro(entrada) {
+  if (typeof entrada === "number") {
+    const arredondado = Math.round(entrada * 100) / 100;
+    return Number.isFinite(arredondado) && arredondado > 0 ? arredondado : null;
+  }
+  if (typeof entrada !== "string") return null;
+  const texto = entrada.trim().replace(/^R\$\s*/, "");
+  if (!/^(\d{1,3}(\.\d{3})+|\d+)(,\d{1,2})?$/.test(texto)) return null;
+  const numero = Number(texto.replace(/\./g, "").replace(",", "."));
+  return numero > 0 ? numero : null;
+}
+
+// "05/05/2025" (dia/mês/ano) -> "2025-05-05". Aceita também "2025-05-05".
+// Dia que não existe no calendário ("31/02/2025") devolve null.
+function dataBrasileira(entrada) {
+  if (typeof entrada !== "string") return null;
+  const texto = entrada.trim();
+  const br = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(texto);
+  const iso = br ? `${br[3]}-${br[2]}-${br[1]}` : texto;
+  return dataValida(iso) ? iso : null;
+}
+
+app.post("/webhooks/tally", async (req, res) => {
+  const dados = req.body?.data;
+  const respostas =
+    dados?.fields && typeof dados.fields === "object" && !Array.isArray(dados.fields)
+      ? dados.fields
+      : {};
+
+  const submissionId = typeof dados?.submissionId === "string" ? dados.submissionId.trim() : "";
+  const email = typeof respostas.email === "string" ? respostas.email.trim().toLowerCase() : "";
+  const valor = valorBrasileiro(respostas.valor);
+  const dataLancamento = dataBrasileira(respostas.data);
+  const descricao = typeof respostas.descricao === "string" ? respostas.descricao.trim() : "";
+
+  const errados = {
+    submissionId: submissionId === "" || submissionId.length > 100,
+    email: !/^[^\s@]+@[^\s@]+$/.test(email) || email.length > 254,
+    valor: valor === null,
+    data: dataLancamento === null,
+    descricao: descricao === "" || descricao.length > DESCRICAO_MAX,
+  };
+  const invalidos = CAMPOS_TALLY.filter((c) => errados[c]);
+  if (invalidos.length > 0) {
+    return camposInvalidos(res, invalidos);
+  }
+
+  try {
+    // Quem é: o email do formulário identifica a pessoa em public.usuarios.
+    const { data: usuario, error: erroUsuario } = await supabase
+      .from("usuarios")
+      .select("usuario_id")
+      .eq("email", email)
+      .maybeSingle();
+    if (erroUsuario) throw erroUsuario;
+    if (!usuario) {
+      return res.status(422).json({ erro: "usuario_nao_encontrado" });
+    }
+
+    // O formulário não diz conta nem categoria, e o lançamento exige as duas.
+    // Regra por enquanto: primeira conta da pessoa e primeira categoria de saída dela.
+    const [conta, categoria] = await Promise.all([
+      supabase
+        .from("contas")
+        .select("conta_id")
+        .eq("usuario_id", usuario.usuario_id)
+        .order("conta_id")
+        .limit(1)
+        .maybeSingle(),
+      supabase
+        .from("categorias")
+        .select("categoria_id")
+        .eq("usuario_id", usuario.usuario_id)
+        .eq("tipo", "saida")
+        .order("categoria_id")
+        .limit(1)
+        .maybeSingle(),
+    ]);
+    if (conta.error) throw conta.error;
+    if (categoria.error) throw categoria.error;
+    if (!conta.data || !categoria.data) {
+      return res.status(422).json({ erro: "usuario_sem_conta_ou_categoria" });
+    }
+
+    // Sem select antes do insert: o índice único de submissao_tally decide, de forma atômica.
+    // ignoreDuplicates vira "ON CONFLICT DO NOTHING": no reenvio nada é gravado e o banco
+    // devolve zero linhas, é assim que sabemos que foi duplicado.
+    const { data: criadas, error } = await supabase
+      .from("lancamentos")
+      .upsert(
+        {
+          usuario_id: usuario.usuario_id,
+          conta_id: conta.data.conta_id,
+          categoria_id: categoria.data.categoria_id,
+          tipo: "saida",
+          valor,
+          data_lancamento: dataLancamento,
+          descricao,
+          submissao_tally: submissionId,
+        },
+        { onConflict: "submissao_tally", ignoreDuplicates: true }
+      )
+      .select("lancamento_id");
+    if (error) throw error;
+
+    res.status(201).json({ duplicado: criadas.length === 0 });
+  } catch (err) {
+    // O detalhe fica só no log do servidor; o Tally recebe um erro curto (e tenta de novo).
+    console.error("Falha ao processar webhook do Tally:", err);
+    res.status(500).json({ erro: "erro_ao_processar_webhook_tally" });
+  }
+});
+
 // Rota que não existe: JSON, como o resto da API (o padrão do Express é HTML).
 app.use((req, res) => {
   res.status(404).json({ erro: "rota_nao_encontrada" });
@@ -197,7 +317,7 @@ app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
   // JSON malformado no corpo: nenhum campo pôde ser lido.
   if (err.type === "entity.parse.failed") {
-    return camposInvalidos(res, CAMPOS);
+    return camposInvalidos(res, req.path === "/webhooks/tally" ? CAMPOS_TALLY : CAMPOS);
   }
   // Outros erros de pedido (corpo grande demais, charset inválido...): culpa de quem chamou.
   if (err.status >= 400 && err.status < 500) {
