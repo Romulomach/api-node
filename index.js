@@ -187,9 +187,17 @@ app.get("/transacoes", async (req, res) => {
   }
 });
 
-// POST /webhooks/tally: cada resposta do formulário do Tally vira um lançamento de saída.
-// Corpo: { data: { submissionId, fields: { email, valor, data, descricao } } }
-const CAMPOS_TALLY = ["submissionId", "email", "valor", "data", "descricao"];
+// POST /webhooks/tally: cada resposta do formulário do Tally vira um lançamento.
+//
+// O Tally manda "fields" como LISTA de perguntas { key, label, type, value, options? }.
+// Duas perguntas do formulário têm label vazio, então cada uma é achada pelo type:
+//   INPUT_EMAIL  -> email da pessoa (acha o usuário)
+//   DROPDOWN     -> tipo: "Entrada" ou "Saida" (value = lista de ids; o texto está em options)
+//   INPUT_NUMBER -> valor (número)
+//   INPUT_TEXT   -> descrição
+//   INPUT_DATE   -> data (opcional). Sem ela, vale o dia do envio (data.createdAt) em São Paulo.
+// Se o formulário ganhar outra pergunta do mesmo type, vale a primeira da lista.
+const CAMPOS_TALLY = ["submissionId", "email", "tipo", "valor", "data", "descricao"];
 
 // Formato brasileiro: ponto separa o milhar, vírgula separa os centavos.
 // "1.250,80" -> 1250.8. Aceita "R$" na frente e número puro. Zero, negativo, "12.5"
@@ -216,22 +224,53 @@ function dataBrasileira(entrada) {
   return dataValida(iso) ? iso : null;
 }
 
+// Primeira pergunta da lista com esse type (ou undefined).
+function perguntaDoTipo(perguntas, type) {
+  return Array.isArray(perguntas) ? perguntas.find((p) => p?.type === type) : undefined;
+}
+
+// Lista suspensa: "value" traz o id da opção marcada e o texto dela está em "options".
+// "Entrada" -> "entrada"; "Saida" ou "Saída" -> "saida"; qualquer outra coisa -> null.
+function tipoDoDropdown(pergunta) {
+  const id = Array.isArray(pergunta?.value) ? pergunta.value[0] : undefined;
+  const opcao = Array.isArray(pergunta?.options)
+    ? pergunta.options.find((o) => o?.id === id)
+    : undefined;
+  if (typeof opcao?.text !== "string") return null;
+  const texto = opcao.text.normalize("NFD").replace(/\p{Diacritic}/gu, "").trim().toLowerCase();
+  return texto === "entrada" || texto === "saida" ? texto : null;
+}
+
+// Data e hora ISO do Tally (sempre em UTC) -> "AAAA-MM-DD" do dia em São Paulo.
+// Às 21h de 01/12 no Brasil o relógio UTC já marca 02/12: sem a conversão o lançamento
+// cairia no dia (e, em 31/12, no ano) errado.
+function diaEmSaoPaulo(iso) {
+  if (typeof iso !== "string") return null;
+  const momento = new Date(iso);
+  if (Number.isNaN(momento.getTime())) return null;
+  return momento.toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+}
+
 app.post("/webhooks/tally", async (req, res) => {
   const dados = req.body?.data;
-  const respostas =
-    dados?.fields && typeof dados.fields === "object" && !Array.isArray(dados.fields)
-      ? dados.fields
-      : {};
+  const perguntas = dados?.fields;
 
   const submissionId = typeof dados?.submissionId === "string" ? dados.submissionId.trim() : "";
-  const email = typeof respostas.email === "string" ? respostas.email.trim().toLowerCase() : "";
-  const valor = valorBrasileiro(respostas.valor);
-  const dataLancamento = dataBrasileira(respostas.data);
-  const descricao = typeof respostas.descricao === "string" ? respostas.descricao.trim() : "";
+  const respostaEmail = perguntaDoTipo(perguntas, "INPUT_EMAIL")?.value;
+  const email = typeof respostaEmail === "string" ? respostaEmail.trim().toLowerCase() : "";
+  const tipo = tipoDoDropdown(perguntaDoTipo(perguntas, "DROPDOWN"));
+  const valor = valorBrasileiro(perguntaDoTipo(perguntas, "INPUT_NUMBER")?.value);
+  const perguntaData = perguntaDoTipo(perguntas, "INPUT_DATE");
+  const dataLancamento = perguntaData
+    ? dataBrasileira(perguntaData.value)
+    : diaEmSaoPaulo(dados?.createdAt);
+  const respostaTexto = perguntaDoTipo(perguntas, "INPUT_TEXT")?.value;
+  const descricao = typeof respostaTexto === "string" ? respostaTexto.trim() : "";
 
   const errados = {
     submissionId: submissionId === "" || submissionId.length > 100,
     email: !/^[^\s@]+@[^\s@]+$/.test(email) || email.length > 254,
+    tipo: tipo === null,
     valor: valor === null,
     data: dataLancamento === null,
     descricao: descricao === "" || descricao.length > DESCRICAO_MAX,
@@ -254,7 +293,8 @@ app.post("/webhooks/tally", async (req, res) => {
     }
 
     // O formulário não diz conta nem categoria, e o lançamento exige as duas.
-    // Regra por enquanto: primeira conta da pessoa e primeira categoria de saída dela.
+    // Regra por enquanto: primeira conta da pessoa e primeira categoria do mesmo tipo
+    // (entrada ou saída) escolhido no formulário.
     const [conta, categoria] = await Promise.all([
       supabase
         .from("contas")
@@ -267,7 +307,7 @@ app.post("/webhooks/tally", async (req, res) => {
         .from("categorias")
         .select("categoria_id")
         .eq("usuario_id", usuario.usuario_id)
-        .eq("tipo", "saida")
+        .eq("tipo", tipo)
         .order("categoria_id")
         .limit(1)
         .maybeSingle(),
@@ -288,7 +328,7 @@ app.post("/webhooks/tally", async (req, res) => {
           usuario_id: usuario.usuario_id,
           conta_id: conta.data.conta_id,
           categoria_id: categoria.data.categoria_id,
-          tipo: "saida",
+          tipo,
           valor,
           data_lancamento: dataLancamento,
           descricao,
